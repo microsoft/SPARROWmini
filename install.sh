@@ -43,7 +43,9 @@ usage() {
 Usage: sudo ./install.sh --pass <wifi-psk> [options]
 
 Required:
-  --pass <psk>                WPA2 password for the Pi's Wi-Fi hotspot (8-63 chars)
+  --pass <psk|@file>          WPA2 password for the Pi's Wi-Fi hotspot (8-63 chars).
+                              Accepts @/path/to/file to read it from a file instead
+                              of the command line (keeps it out of 'ps aux').
 
 Optional:
   --ssid <name>               Hotspot SSID. Default: SparrowMini
@@ -57,8 +59,9 @@ Optional:
   --email <addr>              Onboarding email                (required if --mode direct)
   --ftp-user <name>           FTP username for IP-camera push uploads. Default:
                               camera (leave unset to keep the shipped default).
-  --ftp-pass <pass>           FTP password for IP-camera push uploads. Default:
+  --ftp-pass <pass|@file>     FTP password for IP-camera push uploads. Default:
                               password (leave unset to keep the shipped default).
+                              Accepts @/path/to/file, same as --pass / --api-key.
   --no-xbee                   Skip the XBee radio configuration step
   --xbee-family 868|900       XBee module family. 868 = XBee SX 868, 900 = XBee-PRO
                               900 / 900HP (skips BR, which errors on 900-family).
@@ -93,6 +96,23 @@ log()   { echo "[install] $*"; }
 warn()  { echo "[install][WARN] $*" >&2; }
 err()   { echo "[install][ERROR] $*" >&2; }
 
+# Resolve a secret flag value: "@/path/to/file" -> file contents (trailing
+# CR/LF stripped); anything else -> returned verbatim. Lets callers pass a
+# password/key via a file instead of a command-line argument, so it never
+# shows up in `ps aux` / the Windows process list. Used by --pass, --ftp-pass
+# and --api-key. Exits 2 if an @file is named but missing (set -e propagates
+# the subshell exit through the `VAR="$(resolve_secret ...)"` assignment).
+resolve_secret() {
+  local raw="$1"
+  if [[ "$raw" == @* ]]; then
+    local f="${raw:1}"
+    [[ -f "$f" ]] || { err "Secret file not found: $f"; exit 2; }
+    tr -d '\r\n' < "$f"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
 # -----------------------------------------------------------------------------
 # Arg parsing
 # -----------------------------------------------------------------------------
@@ -114,6 +134,15 @@ while [[ $# -gt 0 ]]; do
     *)             err "Unknown argument: $1"; usage; exit 2 ;;
   esac
 done
+
+# Resolve @file secrets BEFORE validation. This must happen here — the --pass
+# length check below measures ${#WIFI_PASS}, so if resolution ran later (where
+# the API key's does) the check would measure the @path, not the password, and
+# the Pi would come up with the literal "@/tmp/..." string as its hotspot key.
+# These are plain (non-`local`) assignments so set -e propagates a missing-file
+# exit out of the command substitution.
+WIFI_PASS="$(resolve_secret "$WIFI_PASS")"
+FTP_PASS="$(resolve_secret "$FTP_PASS")"
 
 # -----------------------------------------------------------------------------
 # Validation
@@ -630,18 +659,11 @@ step_onboarding() {
     return 0
   fi
 
-  # Resolve the API key value (literal or @/path/to/file).
-  local key=""
-  if [[ "$API_KEY_RAW" == @* ]]; then
-    local key_file="${API_KEY_RAW:1}"
-    if [[ ! -f "$key_file" ]]; then
-      err "API key file not found: $key_file"
-      exit 5
-    fi
-    key="$(tr -d '\r\n' < "$key_file")"
-  else
-    key="$API_KEY_RAW"
-  fi
+  # Resolve the API key value (literal or @/path/to/file) via the shared helper.
+  # Split the declaration from the assignment so set -e still sees a missing
+  # @file (a `local key="$(...)"` one-liner would mask the subshell's exit).
+  local key
+  key="$(resolve_secret "$API_KEY_RAW")"
   if [[ -z "$key" ]]; then
     err "API key is empty."
     exit 5
